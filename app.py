@@ -28,6 +28,9 @@ from ui import (
     manage_users_page,
     pending_orders_page,
     reports_page,
+    request_confirmation,
+    show_action_notice,
+    show_confirmation_dialog,
 )
 
 #[STATE] Module logger used to record password-email delivery failures.
@@ -104,17 +107,25 @@ def render_authentication() -> None:
             if password != confirmation:
                 st.error("The passwords do not match.")
             else:
-                try:
-                    create_customer(name, email, password)
-                except (ValueError, sqlite3.IntegrityError) as error:
-                    message = (
-                        "An account with that email already exists."
-                        if isinstance(error, sqlite3.IntegrityError)
-                        else str(error)
+                def create_customer_account() -> tuple[str, str]:
+                    try:
+                        create_customer(name, email, password)
+                    except (ValueError, sqlite3.IntegrityError) as error:
+                        message = (
+                            "An account with that email already exists."
+                            if isinstance(error, sqlite3.IntegrityError)
+                            else str(error)
+                        )
+                        return "error", message
+                    return (
+                        "success",
+                        "Your customer account is ready. Sign in to continue.",
                     )
-                    st.error(message)
-                else:
-                    st.success("Your customer account is ready. Sign in to continue.")
+
+                request_confirmation(
+                    f"Create a customer account for {name} ({email})?",
+                    create_customer_account,
+                )
 
     #[FLOW] Password-reset branch requests and completes a one-time reset code.
     else:
@@ -131,30 +142,37 @@ def render_authentication() -> None:
                 "Send temporary code", width="stretch"
             )
         if request_submitted:
-            try:
-                code = create_password_reset(reset_email)
-                if code is not None:
-                    try:
-                        send_password_reset_code(reset_email.strip(), code)
-                    except (EmailConfigurationError, OSError, smtplib.SMTPException, ValueError):
-                        discard_password_reset(reset_email)
-                        LOGGER.exception("Could not deliver a password reset email.")
-                        st.error(
-                            "We could not send the reset email. Please contact the "
-                            "system administrator."
-                        )
-                    else:
-                        st.info(
-                            "If the address is registered, a code has been sent. "
-                            "Wait one minute before requesting another."
-                        )
-                else:
-                    st.info(
-                        "If the address is registered, a code has been sent. "
-                        "Wait one minute before requesting another."
-                    )
-            except ValueError as error:
-                st.error(str(error))
+            def send_reset_code() -> tuple[str, str]:
+                try:
+                    code = create_password_reset(reset_email)
+                    if code is not None:
+                        try:
+                            send_password_reset_code(reset_email.strip(), code)
+                        except (
+                            EmailConfigurationError,
+                            OSError,
+                            smtplib.SMTPException,
+                            ValueError,
+                        ):
+                            discard_password_reset(reset_email)
+                            LOGGER.exception("Could not deliver a password reset email.")
+                            return (
+                                "error",
+                                "We could not send the reset email. Please contact "
+                                "the system administrator.",
+                            )
+                except ValueError as error:
+                    return "error", str(error)
+                return (
+                    "info",
+                    "If the address is registered, a code has been sent. "
+                    "Wait one minute before requesting another.",
+                )
+
+            request_confirmation(
+                "Send a password reset code if this email belongs to an account?",
+                send_reset_code,
+            )
 
         with st.form("complete_reset_form"):
             reset_email = st.text_input(
@@ -182,15 +200,25 @@ def render_authentication() -> None:
             if new_password != confirmation:
                 st.error("The passwords do not match.")
             else:
-                try:
-                    changed = reset_password(reset_email, code, new_password)
-                except ValueError as error:
-                    st.error(str(error))
-                else:
+                def change_password() -> tuple[str, str]:
+                    try:
+                        changed = reset_password(reset_email, code, new_password)
+                    except ValueError as error:
+                        return "error", str(error)
                     if changed:
-                        st.success("Password changed. Sign in with your new password.")
-                    else:
-                        st.error("The code is invalid, expired, or has already been used.")
+                        return (
+                            "success",
+                            "Password changed. Sign in with your new password.",
+                        )
+                    return (
+                        "error",
+                        "The code is invalid, expired, or has already been used.",
+                    )
+
+                request_confirmation(
+                    "Change the password for this account?",
+                    change_password,
+                )
 
 
 #[PURPOSE] Wrap a page with authentication so signed-out users see the access form.
@@ -294,4 +322,6 @@ if user is not None:
     with st.sidebar:
         st.caption(f"Signed in as **{user['name']}**")
         st.badge(user["role"])
+show_confirmation_dialog()
+show_action_notice()
 navigation.run()

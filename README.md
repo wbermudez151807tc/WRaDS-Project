@@ -6,9 +6,10 @@ process orders; Admins can also provision accounts and view reports.
 
 ## Run locally
 
-Install Streamlit and pandas in your Python environment, then run:
+Install the project dependencies, then run:
 
 ```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\streamlit.exe run app.py
 ```
 
@@ -47,3 +48,24 @@ expires after 10 minutes. The app needs SMTP access to send reset codes.
 `username` and `password`. Use `use_tls = true` for STARTTLS, or choose
 `use_ssl = true` for an SSL connection (not both). If your provider needs an
 app-specific password, use that instead of your normal account password.
+
+## Configure delivery maps and road distances
+
+Delivery maps use Folium with OpenStreetMap tiles, and road distances use the
+public OSRM routing service. No mapping API keys or billing setup are required.
+The public map tiles and OSRM service depend on internet access and are subject
+to their providers' availability and usage policies.
+
+The store destination defaults to `7.0644, 125.6088` in `delivery_location.py`.
+Delivery orders request browser geolocation when the delivery form is opened.
+Customers can re-detect, click the map to move their pin, or enter coordinates
+manually. Browser geolocation requires HTTPS or localhost. The app saves the
+distance, not the selected coordinates.
+
+If OSRM is unavailable, the app displays a geodesic straight-line estimate and
+clearly labels it as an estimate. Delivery submission remains disabled until a
+road route is available so estimated straight-line distances are not used to
+calculate a delivery charge.
+
+`.streamlit\secrets.toml` and `.env` are excluded by `.gitignore`; never commit
+credentials or other secrets.

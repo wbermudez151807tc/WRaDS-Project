@@ -1,11 +1,27 @@
 #[PURPOSE] Render every WRaDS page and collect the user inputs for account, order, report, and administration workflows.
 #[SECTION] Standard-library imports for timestamps and price calculations.
+from collections.abc import Callable
 from datetime import datetime
 import math
 import sqlite3
 
+import folium
 import pandas as pd
 import streamlit as st
+from streamlit_js_eval import get_geolocation
+from streamlit_folium import st_folium
+
+from delivery_location import (
+    FALLBACK_LAT,
+    FALLBACK_LNG,
+    RouteResult,
+    STORE_LAT,
+    STORE_LNG,
+    calculate_delivery_fee,
+    format_route_duration,
+    get_osrm_route,
+    validate_coordinates,
+)
 
 #[SECTION] Database operations shared by the Streamlit page functions.
 from db import (
@@ -28,6 +44,58 @@ WATER_PRICES = {"Purified": 20, "Mineral": 25, "Alkaline": 35}
 NEW_CONTAINER_PRICE = 125
 CONTAINER_DEPOSIT = 125
 ACTIVE_ORDER_STATUSES = {"Pending", "Out for Delivery"}
+
+
+#[CONFIRMATION] Queue consequential actions and show a modal with explicit Yes / No choices.
+def request_confirmation(message: str, action: Callable[[], tuple[str, str]]) -> None:
+    st.session_state["pending_confirmation"] = {
+        "message": message,
+        "action": action,
+    }
+    st.rerun()
+
+
+@st.dialog(
+    "Confirm this action",
+    dismissible=False,
+    icon=":material/warning:",
+)
+def _confirmation_dialog() -> None:
+    pending = st.session_state.get("pending_confirmation")
+    if pending is None:
+        st.rerun()
+    st.warning(pending["message"])
+    with st.container(horizontal=True, horizontal_alignment="right"):
+        if st.button("Yes", type="primary", key="confirmation_yes"):
+            st.session_state.pop("pending_confirmation", None)
+            kind, message = pending["action"]()
+            st.session_state["action_notice"] = {
+                "kind": kind,
+                "message": message,
+            }
+            st.rerun()
+        if st.button("No", key="confirmation_no"):
+            st.session_state.pop("pending_confirmation", None)
+            st.rerun()
+
+
+def show_confirmation_dialog() -> None:
+    if "pending_confirmation" in st.session_state:
+        _confirmation_dialog()
+
+
+def show_action_notice() -> None:
+    notice = st.session_state.pop("action_notice", None)
+    if notice is None:
+        return
+    if notice["kind"] == "success":
+        st.success(notice["message"])
+    elif notice["kind"] == "error":
+        st.error(notice["message"])
+    elif notice["kind"] == "warning":
+        st.warning(notice["message"])
+    else:
+        st.info(notice["message"])
 
 
 #[DISPLAY] Format and display a role-scoped order table with customer-visible payable totals.
@@ -76,6 +144,216 @@ def _show_records(records: pd.DataFrame) -> None:
 #[DATA] Load role-scoped orders for the active session user.
 def _load_orders(user_id: int) -> pd.DataFrame:
     return load_records_for_user(user_id)
+
+
+def _delivery_location_controls() -> tuple[float, float]:
+    st.session_state.setdefault(
+        "customer_lat",
+        st.session_state.get("delivery_location_lat", FALLBACK_LAT),
+    )
+    st.session_state.setdefault(
+        "customer_lng",
+        st.session_state.get("delivery_location_lng", FALLBACK_LNG),
+    )
+    st.session_state.setdefault("delivery_location_source", "fallback")
+    st.session_state.setdefault("delivery_geo_attempt", 0)
+    st.session_state.setdefault("delivery_geo_handled_attempt", -1)
+    st.session_state.setdefault("delivery_geo_should_apply", True)
+    st.session_state.setdefault("delivery_geo_message", None)
+    st.session_state.setdefault("delivery_location_input_version", 0)
+    st.session_state.setdefault("delivery_map_key_version", 0)
+
+    geo_attempt = int(st.session_state["delivery_geo_attempt"])
+    geolocation = get_geolocation(component_key=f"delivery_geolocation_{geo_attempt}")
+    if (
+        geolocation is not None
+        and st.session_state["delivery_geo_handled_attempt"] != geo_attempt
+    ):
+        st.session_state["delivery_geo_handled_attempt"] = geo_attempt
+        if isinstance(geolocation, dict) and "error" in geolocation:
+            error = geolocation["error"]
+            detail = (
+                error.get("message", "The browser could not determine your location.")
+                if isinstance(error, dict)
+                else "The browser could not determine your location."
+            )
+            st.session_state["delivery_geo_message"] = (
+                "Automatic location detection was unavailable. "
+                f"Using the current or default location instead. {detail}"
+            )
+            st.session_state["delivery_geo_should_apply"] = False
+        elif isinstance(geolocation, dict):
+            coords = geolocation.get("coords")
+            try:
+                if not isinstance(coords, dict):
+                    raise ValueError("The browser returned incomplete coordinates.")
+                latitude, longitude = validate_coordinates(
+                    coords.get("latitude"),
+                    coords.get("longitude"),
+                )
+            except (TypeError, ValueError):
+                st.session_state["delivery_geo_message"] = (
+                    "Automatic location detection returned invalid coordinates. "
+                    "Use the map or enter coordinates manually."
+                )
+                st.session_state["delivery_geo_should_apply"] = False
+            else:
+                if st.session_state["delivery_geo_should_apply"]:
+                    st.session_state["customer_lat"] = latitude
+                    st.session_state["customer_lng"] = longitude
+                    st.session_state["delivery_location_source"] = "device"
+                    st.session_state["delivery_location_input_version"] += 1
+                    st.session_state["delivery_map_key_version"] += 1
+                    st.session_state["delivery_geo_message"] = None
+                    st.session_state["delivery_geo_should_apply"] = False
+        else:
+            st.session_state["delivery_geo_message"] = (
+                "Automatic location detection returned an unexpected response. "
+                "Use the map or enter coordinates manually."
+            )
+            st.session_state["delivery_geo_should_apply"] = False
+
+    st.subheader("Choose delivery location")
+    st.caption(
+        "Your browser may ask permission to detect your location. Coordinates are "
+        "used to calculate the route and are not saved with the order."
+    )
+    if st.session_state["delivery_geo_message"]:
+        st.warning(st.session_state["delivery_geo_message"])
+    elif (
+        st.session_state["delivery_location_source"] == "fallback"
+        and st.session_state["delivery_geo_should_apply"]
+        and geolocation is None
+    ):
+        st.info("Detecting your location. You can still adjust it manually.")
+
+    if st.button("Re-detect My Location", key="redetect_delivery_location"):
+        st.session_state["delivery_geo_attempt"] = geo_attempt + 1
+        st.session_state["delivery_geo_handled_attempt"] = -1
+        st.session_state["delivery_geo_should_apply"] = True
+        st.session_state["delivery_geo_message"] = None
+        st.rerun()
+
+    input_version = int(st.session_state["delivery_location_input_version"])
+    with st.form(f"manual_delivery_location_{input_version}"):
+        latitude = st.number_input(
+            "Customer latitude",
+            min_value=-90.0,
+            max_value=90.0,
+            value=float(st.session_state["customer_lat"]),
+            step=0.0001,
+            format="%.6f",
+            key=f"manual_delivery_lat_{input_version}",
+        )
+        longitude = st.number_input(
+            "Customer longitude",
+            min_value=-180.0,
+            max_value=180.0,
+            value=float(st.session_state["customer_lng"]),
+            step=0.0001,
+            format="%.6f",
+            key=f"manual_delivery_lng_{input_version}",
+        )
+        coordinates_submitted = st.form_submit_button("Apply coordinates")
+    if coordinates_submitted:
+        try:
+            latitude, longitude = validate_coordinates(latitude, longitude)
+        except ValueError as error:
+            st.error(str(error))
+        else:
+            st.session_state["customer_lat"] = latitude
+            st.session_state["customer_lng"] = longitude
+            st.session_state["delivery_location_source"] = "manual"
+            st.session_state["delivery_geo_should_apply"] = False
+            st.session_state["delivery_geo_handled_attempt"] = geo_attempt
+            st.session_state["delivery_location_input_version"] += 1
+            st.session_state["delivery_map_key_version"] += 1
+            st.rerun()
+
+    return (
+        float(st.session_state["customer_lat"]),
+        float(st.session_state["customer_lng"]),
+    )
+
+
+def _render_delivery_map(
+    customer_lat: float,
+    customer_lng: float,
+    route_result: RouteResult,
+) -> None:
+    st.session_state.setdefault("delivery_map_key_version", 0)
+    st.session_state.setdefault("delivery_location_input_version", 0)
+    st.session_state.setdefault("delivery_location_source", "fallback")
+    st.session_state.setdefault("delivery_geo_should_apply", True)
+    st.caption(
+        "Click anywhere on the map to move your location pin if automatic detection "
+        "is inaccurate."
+    )
+    delivery_map = folium.Map(
+        location=(customer_lat, customer_lng),
+        zoom_start=14,
+        control_scale=True,
+    )
+    folium.Marker(
+        (STORE_LAT, STORE_LNG),
+        tooltip="WRaDS store",
+        popup="Store / destination",
+        icon=folium.Icon(color="green", icon="home", prefix="fa"),
+    ).add_to(delivery_map)
+    folium.Marker(
+        (customer_lat, customer_lng),
+        tooltip="Customer location",
+        popup="Delivery location",
+        icon=folium.Icon(color="red", icon="user", prefix="fa"),
+    ).add_to(delivery_map)
+    if (
+        route_result.ok
+        and not route_result.is_estimate
+        and route_result.route_coordinates
+    ):
+        folium.PolyLine(
+            route_result.route_coordinates,
+            color="#1769aa",
+            weight=5,
+            opacity=0.9,
+            tooltip="Driving route",
+        ).add_to(delivery_map)
+    if (customer_lat, customer_lng) != (STORE_LAT, STORE_LNG):
+        delivery_map.fit_bounds(
+            [(STORE_LAT, STORE_LNG), (customer_lat, customer_lng)],
+            max_zoom=14,
+        )
+
+    map_data = st_folium(
+        delivery_map,
+        returned_objects=["last_clicked"],
+        use_container_width=True,
+        height=480,
+        key=f"delivery_location_map_{st.session_state['delivery_map_key_version']}",
+    )
+    last_clicked = map_data.get("last_clicked") if isinstance(map_data, dict) else None
+    if not isinstance(last_clicked, dict):
+        return
+    try:
+        latitude, longitude = validate_coordinates(
+            last_clicked.get("lat"),
+            last_clicked.get("lng"),
+        )
+    except (TypeError, ValueError):
+        st.warning("The map returned invalid coordinates. Please choose another spot.")
+        return
+
+    if (
+        abs(latitude - customer_lat) > 1e-7
+        or abs(longitude - customer_lng) > 1e-7
+    ):
+        st.session_state["customer_lat"] = latitude
+        st.session_state["customer_lng"] = longitude
+        st.session_state["delivery_location_source"] = "map"
+        st.session_state["delivery_geo_should_apply"] = False
+        st.session_state["delivery_location_input_version"] += 1
+        st.session_state["delivery_map_key_version"] += 1
+        st.rerun()
 
 
 #[PAGE] Render account metrics and a short list of recent orders.
@@ -146,10 +424,46 @@ def create_order_page() -> None:
     gallons = st.number_input("Gallons / jugs", min_value=1, step=1)
 
     delivery_distance_m = 0
+    route_result: RouteResult | None = None
     if fulfillment == "Delivery":
-        delivery_distance_m = st.number_input(
-            "Delivery distance in meters", min_value=0, step=100
-        )
+        customer_lat, customer_lng = _delivery_location_controls()
+        with st.spinner("Calculating the road route..."):
+            route_result = get_osrm_route(
+                STORE_LAT,
+                STORE_LNG,
+                customer_lat,
+                customer_lng,
+            )
+        if route_result is not None and route_result.ok:
+            delivery_distance_m = math.ceil(route_result.distance_m)
+            distance_label = (
+                f"{route_result.distance_m:,.1f} m"
+                + (
+                    f" ({route_result.distance_m / 1000:.2f} km)"
+                    if route_result.distance_m >= 1000
+                    else ""
+                )
+            )
+            distance_col, duration_col = st.columns(2)
+            distance_col.metric(
+                "Estimated straight-line distance"
+                if route_result.is_estimate
+                else "Road distance to the store",
+                distance_label,
+            )
+            duration_col.metric(
+                "Estimated driving time",
+                format_route_duration(route_result.duration_seconds),
+            )
+            if route_result.is_estimate:
+                st.info(
+                    "OSRM is unavailable, so this is a straight-line estimate. "
+                    "Delivery pricing is disabled until a road route is available."
+                )
+        elif route_result is not None:
+            st.error(route_result.error or "Could not calculate the delivery route.")
+
+        _render_delivery_map(customer_lat, customer_lng, route_result)
 
     borrowed_col, returned_col = st.columns(2)
     with borrowed_col:
@@ -166,46 +480,71 @@ def create_order_page() -> None:
     container_amount = (
         int(gallons) * NEW_CONTAINER_PRICE if order_type == "New Container" else 0
     )
-    delivery_amount = (
-        math.ceil((delivery_distance_m - 249) / 250) * 10
-        if fulfillment == "Delivery" and delivery_distance_m > 0
-        else 0
-    )
-    amount = water_amount + container_amount + delivery_amount
+    delivery_amount: int | None = 0
+    if fulfillment == "Delivery":
+        if (
+            route_result is not None
+            and route_result.ok
+            and not route_result.is_estimate
+        ):
+            delivery_amount = calculate_delivery_fee(route_result.distance_m)
+        else:
+            delivery_amount = None
+    amount = water_amount + container_amount + (delivery_amount or 0)
     peso_effect = (
         int(containers_borrowed) - int(containers_returned)
     ) * CONTAINER_DEPOSIT
     final_payable = amount + peso_effect
 
-    #[DISPLAY] Present the calculated components as a three-column estimate.
+    #[DISPLAY] Avoid pricing delivery orders when only an estimated distance is available.
     st.subheader("Estimated total")
     amount_col, deposit_col, payable_col = st.columns(3)
-    amount_col.metric("Order amount", f"₱{amount:,.2f}")
+    amount_col.metric(
+        "Order amount",
+        (
+            f"₱{amount:,.2f}"
+            if delivery_amount is not None
+            else "Unavailable"
+        ),
+    )
     deposit_col.metric("Container deposit / credit", f"₱{peso_effect:,.2f}")
-    payable_col.metric("Final payable", f"₱{final_payable:,.2f}")
+    payable_col.metric(
+        "Final payable",
+        f"₱{final_payable:,.2f}" if delivery_amount is not None else "Unavailable",
+    )
 
-    #[SUBMIT] Save the order and surface database or authorization errors.
-    if st.button("Place order", type="primary"):
-        try:
-            save_record(
-                actor_id=user_id,
-                customer_user_id=customer_id,
-                customer_name=customer_name,
-                order_type=order_type,
-                fulfillment=fulfillment,
-                water_type=water_type,
-                gallons=int(gallons),
-                delivery_distance_m=int(delivery_distance_m),
-                containers_borrowed=int(containers_borrowed),
-                containers_returned=int(containers_returned),
-                amount=float(amount),
-                peso_effect=float(peso_effect),
-                created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            )
-        except (PermissionError, ValueError, sqlite3.IntegrityError) as error:
-            st.error(str(error))
-        else:
-            st.success("Order placed and added to pending orders.")
+    #[SUBMIT] Ask for confirmation before saving the order.
+    if st.button(
+        "Place order",
+        type="primary",
+        disabled=delivery_amount is None,
+    ):
+        def place_order() -> tuple[str, str]:
+            try:
+                save_record(
+                    actor_id=user_id,
+                    customer_user_id=customer_id,
+                    customer_name=customer_name,
+                    order_type=order_type,
+                    fulfillment=fulfillment,
+                    water_type=water_type,
+                    gallons=int(gallons),
+                    delivery_distance_m=int(delivery_distance_m),
+                    containers_borrowed=int(containers_borrowed),
+                    containers_returned=int(containers_returned),
+                    amount=float(amount),
+                    peso_effect=float(peso_effect),
+                    created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                )
+            except (PermissionError, ValueError, sqlite3.IntegrityError) as error:
+                return "error", str(error)
+            return "success", "Order placed and added to pending orders."
+
+        request_confirmation(
+            f"Place this order for {customer_name} with an estimated total of "
+            f"₱{final_payable:,.2f}?",
+            place_order,
+        )
 
 
 #[PAGE] Show active orders and provide status or cancellation controls by role.
@@ -221,16 +560,21 @@ def pending_orders_page() -> None:
     if pending.empty:
         return
 
-    #[ADMINISTRATION] Staff and admins may move an active order to another valid status.
-    if user["role"] in {"Staff", "Admin"}:
+    #[AUTHORIZATION] Staff can update only orders linked to a Customer account.
+    status_orders = pending
+    if user["role"] == "Staff":
+        status_orders = pending[pending["customer_user_id"].notna()]
+
+    #[ADMINISTRATION] Staff and admins may move eligible active orders to another status.
+    if user["role"] in {"Staff", "Admin"} and not status_orders.empty:
         st.subheader("Update order status")
         with st.form("update_order_status_form"):
             order_id = st.selectbox(
                 "Order number",
-                pending["id"].astype(int).tolist(),
+                status_orders["id"].astype(int).tolist(),
                 format_func=lambda value: (
                     f"#{value} — "
-                    f"{pending.loc[pending['id'] == value, 'customer_name'].iloc[0]}"
+                    f"{status_orders.loc[status_orders['id'] == value, 'customer_name'].iloc[0]}"
                 ),
             )
             status = st.selectbox(
@@ -239,16 +583,25 @@ def pending_orders_page() -> None:
             )
             submitted = st.form_submit_button("Update order")
         if submitted:
-            try:
-                updated = update_record_status(user_id, int(order_id), status)
-            except (PermissionError, ValueError) as error:
-                st.error(str(error))
-            else:
+            old_status = str(
+                pending.loc[pending["id"] == order_id, "status"].iloc[0]
+            )
+
+            def update_status() -> tuple[str, str]:
+                try:
+                    updated = update_record_status(user_id, int(order_id), status)
+                except (PermissionError, ValueError) as error:
+                    return "error", str(error)
                 if updated:
-                    st.success("Order status updated.")
-                    st.rerun()
-                else:
-                    st.warning("That order has already changed. Refresh and try again.")
+                    return "success", "Order status updated."
+                return "warning", "That order has already changed. Refresh and try again."
+
+            request_confirmation(
+                f"Change order #{order_id} from {old_status} to {status}?",
+                update_status,
+            )
+    elif user["role"] == "Staff":
+        st.info("There are no active orders linked to customer accounts to update.")
     #[CANCEL] Customers may cancel only their own pending orders.
     elif user["role"] == "Customer":
         cancellable = pending[pending["status"] == "Pending"]
@@ -262,12 +615,21 @@ def pending_orders_page() -> None:
                 )
                 submitted = st.form_submit_button("Cancel order")
             if submitted:
-                updated = update_record_status(user_id, int(order_id), "Cancelled")
-                if updated:
-                    st.success("Order cancelled.")
-                    st.rerun()
-                else:
-                    st.warning("Only your pending orders can be cancelled.")
+                def cancel_order() -> tuple[str, str]:
+                    try:
+                        updated = update_record_status(
+                            user_id, int(order_id), "Cancelled"
+                        )
+                    except (PermissionError, ValueError) as error:
+                        return "error", str(error)
+                    if updated:
+                        return "success", "Order cancelled."
+                    return "warning", "Only your pending orders can be cancelled."
+
+                request_confirmation(
+                    f"Cancel pending order #{order_id}?",
+                    cancel_order,
+                )
 
 
 #[PAGE] Display order history, excluding pending and out-for-delivery statuses.
@@ -384,27 +746,30 @@ def _manage_user_accounts(user_id: int) -> None:
             if new_password != confirmation:
                 notice = {"kind": "error", "message": "The passwords do not match."}
             else:
-                try:
-                    update_user_details(
-                        user_id,
-                        int(target_id),
-                        name,
-                        email,
-                        role,
-                        is_active,
-                        new_password or None,
-                    )
-                except sqlite3.IntegrityError:
-                    notice = {
-                        "kind": "error",
-                        "message": "An account with that email already exists.",
-                    }
-                except (PermissionError, ValueError) as error:
-                    notice = {"kind": "error", "message": str(error)}
-                else:
-                    notice = {"kind": "success", "message": "Account changes saved."}
+                def save_account_changes() -> tuple[str, str]:
+                    try:
+                        update_user_details(
+                            user_id,
+                            int(target_id),
+                            name,
+                            email,
+                            role,
+                            is_active,
+                            new_password or None,
+                        )
+                    except sqlite3.IntegrityError:
+                        return "error", "An account with that email already exists."
+                    except (PermissionError, ValueError) as error:
+                        return "error", str(error)
+                    st.session_state["account_password_epoch"] = password_epoch + 1
+                    return "success", "Account changes saved."
+
+                request_confirmation(
+                    f"Save the account changes for {target['email']}?",
+                    save_account_changes,
+                )
+                return
             st.session_state["account_management_notice"] = notice
-            st.session_state["account_password_epoch"] = password_epoch + 1
             st.rerun()
 
         #[DELETE] Protect the signed-in administrator, but allow deleting other accounts.
@@ -417,29 +782,25 @@ def _manage_user_accounts(user_id: int) -> None:
                 f"This permanently deletes the account and all {linked_orders} linked "
                 "orders. This cannot be undone."
             )
-            with st.form(f"delete_account_{target_id}"):
-                confirmed = st.checkbox(
-                    f"Confirm deleting {target['email']} and its linked orders"
-                )
-                delete_submitted = st.form_submit_button(
-                    "Delete account and linked orders"
-                )
-            if delete_submitted:
-                if not confirmed:
-                    st.error("Confirm the deletion before continuing.")
-                else:
+            if st.button(
+                "Delete account and linked orders",
+                key=f"delete_account_button_{target_id}",
+            ):
+                def delete_account() -> tuple[str, str]:
                     try:
                         deleted_orders = delete_user_account(user_id, int(target_id))
                     except (PermissionError, ValueError) as error:
-                        st.error(str(error))
-                    else:
-                        st.session_state["account_management_notice"] = {
-                            "kind": "success",
-                            "message": (
-                                f"Account deleted with {deleted_orders} linked orders."
-                            ),
-                        }
-                        st.rerun()
+                        return "error", str(error)
+                    return (
+                        "success",
+                        f"Account deleted with {deleted_orders} linked orders.",
+                    )
+
+                request_confirmation(
+                    f"Permanently delete {target['email']} and its "
+                    f"{linked_orders} linked orders?",
+                    delete_account,
+                )
 
     #[PROVISION] Present a form for creating Staff or Admin accounts.
     st.subheader("Provision a staff account")
@@ -461,18 +822,22 @@ def _manage_user_accounts(user_id: int) -> None:
         if password != confirmation:
             st.error("The passwords do not match.")
         else:
-            try:
-                create_privileged_user(user_id, name, email, password, role)
-            except (PermissionError, ValueError, sqlite3.IntegrityError) as error:
-                message = (
-                    "An account with that email already exists."
-                    if isinstance(error, sqlite3.IntegrityError)
-                    else str(error)
-                )
-                st.error(message)
-            else:
-                st.success(f"{role} account created.")
-                st.rerun()
+            def create_account() -> tuple[str, str]:
+                try:
+                    create_privileged_user(user_id, name, email, password, role)
+                except (PermissionError, ValueError, sqlite3.IntegrityError) as error:
+                    message = (
+                        "An account with that email already exists."
+                        if isinstance(error, sqlite3.IntegrityError)
+                        else str(error)
+                    )
+                    return "error", message
+                return "success", f"{role} account created."
+
+            request_confirmation(
+                f"Create a {role} account for {name} ({email})?",
+                create_account,
+            )
 
     #[DISPLAY] Show account details in a read-only table.
     st.subheader("Account list")
@@ -498,6 +863,7 @@ def _manage_user_accounts(user_id: int) -> None:
 
 #[ADMINISTRATION] Edit or delete order records and manage their linked customer accounts.
 def _manage_order_records(user_id: int) -> None:
+    
     #[DATA] Load all order records and stop when there is nothing to manage.
     records = list_records_admin(user_id)
     if records.empty:
@@ -652,44 +1018,45 @@ def _manage_order_records(user_id: int) -> None:
         )
         save_submitted = st.form_submit_button("Save order changes")
     if save_submitted:
-        try:
-            update_record_admin(
-                actor_id=user_id,
-                record_id=int(record_id),
-                customer_user_id=int(customer["id"]) if customer else None,
-                customer_name=customer_name,
-                order_type=order_type,
-                fulfillment=fulfillment,
-                water_type=water_type,
-                gallons=int(gallons),
-                delivery_distance_m=int(distance),
-                containers_borrowed=int(containers_borrowed),
-                containers_returned=int(containers_returned),
-                amount=float(amount),
-                peso_effect=float(peso_effect),
-                status=status,
-                created_at=created_at,
-            )
-        except (PermissionError, ValueError) as error:
-            st.error(str(error))
-        else:
-            st.success("Order changes saved.")
-            st.rerun()
+        def save_order_changes() -> tuple[str, str]:
+            try:
+                update_record_admin(
+                    actor_id=user_id,
+                    record_id=int(record_id),
+                    customer_user_id=int(customer["id"]) if customer else None,
+                    customer_name=customer_name,
+                    order_type=order_type,
+                    fulfillment=fulfillment,
+                    water_type=water_type,
+                    gallons=int(gallons),
+                    delivery_distance_m=int(distance),
+                    containers_borrowed=int(containers_borrowed),
+                    containers_returned=int(containers_returned),
+                    amount=float(amount),
+                    peso_effect=float(peso_effect),
+                    status=status,
+                    created_at=created_at,
+                )
+            except (PermissionError, ValueError) as error:
+                return "error", str(error)
+            return "success", "Order changes saved."
+
+        request_confirmation(
+            f"Save the changes to order #{record_id}?",
+            save_order_changes,
+        )
 
     st.subheader("Delete an order")
-    with st.form(f"delete_order_{record_id}"):
-        confirmed = st.checkbox(
-            f"Confirm permanently deleting order #{record_id}"
+    if st.button("Delete order", key=f"delete_order_button_{record_id}"):
+        def delete_order() -> tuple[str, str]:
+            if delete_record_admin(user_id, int(record_id)):
+                return "success", f"Order #{record_id} deleted."
+            return "warning", "That order no longer exists."
+
+        request_confirmation(
+            f"Permanently delete order #{record_id}?",
+            delete_order,
         )
-        delete_submitted = st.form_submit_button("Delete order")
-    if delete_submitted:
-        if not confirmed:
-            st.error("Confirm the deletion before continuing.")
-        elif delete_record_admin(user_id, int(record_id)):
-            st.success(f"Order #{record_id} deleted.")
-            st.rerun()
-        else:
-            st.warning("That order no longer exists.")
 
 
 #[PAGE] Restrict reports to administrators and summarize delivered order activity.
@@ -754,6 +1121,35 @@ def about_page() -> None:
         "New containers are ₱125 each. Container deposits or credits are "
         "calculated at ₱125 per container. Delivery is ₱10 per 250 meters."
     )
+    st.subheader("Frequently asked questions")
+    with st.expander("Why does WRaDS ask for my location?"):
+        st.write(
+            "For delivery orders, your browser location is used to calculate a "
+            "driving route and delivery fee to the WRaDS store. You can deny "
+            "permission and enter coordinates manually."
+        )
+    with st.expander("How do I correct an inaccurate location?"):
+        st.write(
+            "Click the map to move the customer pin. You can also enter latitude "
+            "and longitude and select **Apply coordinates**."
+        )
+    with st.expander("What if the map or route cannot be loaded?"):
+        st.write(
+            "Check your internet connection. If OSRM routing is unavailable, WRaDS "
+            "shows a straight-line estimate but blocks delivery orders until a road "
+            "route is available. Pickup orders remain available, and you can still "
+            "enter coordinates manually."
+        )
+    with st.expander("Are my exact coordinates saved with the order?"):
+        st.write(
+            "No. WRaDS uses your selected location to calculate the route, but saves "
+            "the road distance in meters rather than your exact coordinates."
+        )
+    with st.expander("Which orders can Staff update?"):
+        st.write(
+            "Staff can change the status of active orders linked to a Customer "
+            "account. Admins can also manage historical and unassigned records."
+        )
 
 
 #[AUTHORIZATION] Resolve the current user through the shared database helper.
@@ -763,5 +1159,11 @@ def _current_user(user_id: int) -> dict | None:
 
 #[SESSION] Remove the signed-in user and rerun to return the app to authentication.
 def logout_page() -> None:
-    st.session_state.pop("user_id", None)
-    st.rerun()
+    def logout() -> tuple[str, str]:
+        st.session_state.pop("user_id", None)
+        return "success", "You have been logged out."
+
+    st.title("Log out", icon=":material/logout:")
+    st.warning("Confirm that you want to end your WRaDS session.")
+    if st.button("Log out", type="primary"):
+        request_confirmation("Log out of WRaDS?", logout)

@@ -1,0 +1,7 @@
+streamlit>=1.46,<2
+pandas>=2.0,<4
+requests>=2.31,<3
+streamlit-js-eval>=1.0.0,<2
+folium>=0.19,<1
+streamlit-folium>=0.25,<1
+geopy>=2.4,<3

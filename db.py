@@ -783,7 +783,20 @@ def update_record_status(actor_id: int, record_id: int, status: str) -> bool:
                 """,
                 (status, record_id, actor_id),
             )
-        elif actor["role"] in {"Staff", "Admin"}:
+        elif actor["role"] == "Staff":
+            cursor = conn.execute(
+                """
+                UPDATE records SET status = ?
+                WHERE id = ?
+                  AND EXISTS (
+                      SELECT 1 FROM users
+                      WHERE users.id = records.customer_user_id
+                        AND users.role = 'Customer'
+                  )
+                """,
+                (status, record_id),
+            )
+        elif actor["role"] == "Admin":
             cursor = conn.execute(
                 "UPDATE records SET status = ? WHERE id = ?",
                 (status, record_id),
