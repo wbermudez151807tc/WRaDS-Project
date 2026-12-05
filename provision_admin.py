@@ -4,7 +4,7 @@ import getpass
 import sqlite3
 import sys
 
-from db import create_initial_admin, init_db
+from shared.database import create_initial_admin, init_db
 
 
 #[PURPOSE] Initialize the database and interactively create the sole initial administrator.

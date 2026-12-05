@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import db
+from shared import database as db
 
 
 class StaffOrderScopeTests(unittest.TestCase):

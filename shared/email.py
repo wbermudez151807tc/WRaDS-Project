@@ -7,7 +7,6 @@ from email.message import EmailMessage
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
 
-
 #[PURPOSE] Identify SMTP or sender configuration problems separately from delivery failures.
 class EmailConfigurationError(RuntimeError):
     pass

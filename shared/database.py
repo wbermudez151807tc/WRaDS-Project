@@ -17,7 +17,8 @@ import pandas as pd
 #[CONFIG] Resolve the SQLite database path from environment configuration or use the project database.
 DB_PATH = Path(
     os.environ.get(
-        "WRADS_DB_PATH", str(Path(__file__).resolve().with_name("water_system.db"))
+        "WRADS_DB_PATH",
+        str(Path(__file__).resolve().parent.parent / "water_system.db"),
     )
 )
 #[SECURITY] Set password and reset-code hashing work factors and reset timing limits.

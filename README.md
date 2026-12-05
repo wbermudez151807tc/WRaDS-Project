@@ -17,7 +17,21 @@ PowerShell and do not require activating the Python environment.
   [python.org](https://www.python.org/downloads/windows/). During setup, enable
   **Add Python to PATH**.
 - An internet connection for the first-time package installation and, if
-  enabled, password-reset email.
+  enabled, password-reset email and delivery route lookup.
+
+## How the project is organized
+
+- `app.py` starts the app and connects each page to the sidebar.
+- `auth\` contains sign-in, customer account creation, and password reset.
+- `sections\` contains the separate pages shown in the workspace menu.
+- `shared\` contains the database, email, constants, and shared page helpers.
+- `delivery_location.py` handles delivery distance and route lookup.
+- `provision_admin.py` creates the first Admin account.
+- `tests\` contains automated checks for key app behavior.
+
+This layout keeps related features together. For example, a change to the
+password-reset form belongs in `auth\forgot_password.py`, while common database
+operations belong in `shared\database.py`.
 
 ## 1. Open the project folder
 
@@ -61,11 +75,11 @@ Run these commands from the project folder:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install streamlit pandas
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Streamlit displays the web pages. Pandas helps the app prepare order tables and
-reports. The other app functions use Python's built-in libraries.
+`requirements.txt` lists the app's packages, including Streamlit for the web
+pages, Folium for the map, and Pandas for order tables and reports.
 
 ## 4. Create the first Admin account
 
@@ -115,21 +129,17 @@ to that user, so check the confirmation details before approving a deletion.
 You can run and use the app without email setup. Email is needed only for the
 **Forgot password** feature.
 
-1. Copy the example settings file. If your real settings file already exists,
-   edit it instead of copying over it.
+1. Open the settings file. If it does not exist yet, Notepad will let you
+   create it. The `.streamlit\secrets.toml` file is ignored by Git so your
+   email password is not added to source control.
 
    ```powershell
-   Copy-Item .streamlit\secrets.toml.example .streamlit\secrets.toml
-   ```
-
-2. Open the new file:
-
-   ```powershell
+   New-Item -ItemType Directory -Force .streamlit | Out-Null
    notepad .streamlit\secrets.toml
    ```
 
-3. Replace the example values with the SMTP settings from your email provider.
-   The file should have this shape:
+2. Enter the SMTP settings from your email provider. Replace the sample values
+   below with your own settings:
 
    ```toml
    [email]
@@ -147,7 +157,7 @@ You can run and use the app without email setup. Email is needed only for the
    app-specific password instead of your normal email password. Use either
    STARTTLS (`use_tls = true`) or SSL (`use_ssl = true`), not both.
 
-4. Save the file and restart WRaDS.
+3. Save the file and restart WRaDS.
 
 Reset codes are one-time codes that expire after 10 minutes. Never share a
 reset code with another person. The real secrets file is excluded from Git;
@@ -194,12 +204,12 @@ Test-Path .venv\Scripts\python.exe
 
 The result should be `True`.
 
-### The app says `No module named streamlit` or `No module named pandas`
+### The app says `No module named ...`
 
 Install the packages using the project environment's Python:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install streamlit pandas
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 Using `pip` from a different Python installation may install packages where
